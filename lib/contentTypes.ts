@@ -2,7 +2,15 @@ export type BlockKind = 'animation' | 'interactive' | 'definition' | 'qa' | 'ill
 export type InsertKind = 'paragraph' | BlockKind;
 export type ViewMode = 'editor' | 'preview';
 export type DropPosition = 'before' | 'after';
-export type ImageItem = { id: string; name: string; dataUrl: string };
+export type ImageItem = {
+  id: string;
+  name: string;
+  url?: string;
+  path?: string;
+  dataUrl?: string; // Backward compatible fallback for older prototype documents.
+  mimeType?: string;
+  size?: number;
+};
 export type ParagraphNode = { id: string; kind: 'paragraph'; text: string };
 export type BlockNode = {
   id: string;

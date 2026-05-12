@@ -1,6 +1,7 @@
 'use client';
 
 import { ChangeEvent, DragEvent as ReactDragEvent, ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import katex from 'katex';
 import { supabase } from '@/lib/supabaseClient';
 import {
@@ -102,6 +103,21 @@ function createBlock(blockKind: BlockKind): BlockNode {
 
 function cx(...classes: Array<string | false | null | undefined>) {
   return classes.filter(Boolean).join(' ');
+}
+
+const IMAGE_BUCKET = 'document-images';
+
+function safeFileExtension(file: File) {
+  const rawExtension = file.name.split('.').pop()?.toLowerCase() || file.type.split('/').pop() || 'png';
+  return rawExtension.replace(/[^a-z0-9]/g, '') || 'png';
+}
+
+function imageStoragePath(documentId: string, blockId: string, imageId: string, file: File) {
+  return `documents/${documentId}/${blockId}/${imageId}.${safeFileExtension(file)}`;
+}
+
+function imageSource(image: ImageItem) {
+  return image.url || image.dataUrl || '';
 }
 
 function renderTextWithLinks(text: string, keyPrefix: string): ReactNode[] {
@@ -466,36 +482,106 @@ export default function CreatorEditor({ document, onBack, onDocumentSaved }: Cre
     setActiveNodeId((currentActiveId) => (currentActiveId === id ? null : currentActiveId));
   }
 
-  function handleImageInput(id: string, slot: ImageSlot, event: ChangeEvent<HTMLInputElement>) {
-    const files = Array.from(event.target.files ?? []);
+  async function handleImageInput(id: string, slot: ImageSlot, event: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(event.target.files ?? []).filter((file) => file.type.startsWith('image/'));
     event.target.value = '';
-    files.forEach((file) => {
-      if (!file.type.startsWith('image/')) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        const image: ImageItem = {
-          id: makeId(),
-          name: file.name,
-          dataUrl: String(reader.result),
-        };
-        commitNodes((current) =>
-          current.map((node) => {
-            if (node.id !== id || node.kind !== 'block') return node;
-            return { ...node, [slot]: [...node[slot], image] };
-          }),
-        );
+
+    if (!files.length) return;
+
+    if (!supabase) {
+      setSaveState('error');
+      setSaveError('Connect Supabase before uploading images.');
+      return;
+    }
+
+    setSaveState('saving');
+    setSaveError('');
+
+    for (const file of files) {
+      const imageId = makeId();
+      const path = imageStoragePath(document.id, id, imageId, file);
+
+      const { error: uploadError } = await supabase.storage.from(IMAGE_BUCKET).upload(path, file, {
+        cacheControl: '3600',
+        contentType: file.type || undefined,
+        upsert: false,
+      });
+
+      if (uploadError) {
+        setSaveState('error');
+        setSaveError(`Image upload failed: ${uploadError.message}`);
+        continue;
+      }
+
+      const { data } = supabase.storage.from(IMAGE_BUCKET).getPublicUrl(path);
+      const image: ImageItem = {
+        id: imageId,
+        name: file.name,
+        path,
+        url: data.publicUrl,
+        mimeType: file.type,
+        size: file.size,
       };
-      reader.readAsDataURL(file);
-    });
+
+      commitNodes((current) =>
+        current.map((node) => {
+          if (node.id !== id || node.kind !== 'block') return node;
+          return { ...node, [slot]: [...node[slot], image] };
+        }),
+      );
+    }
+  }
+
+  async function deleteStoredImages(images: ImageItem[]) {
+    const paths = images.map((image) => image.path).filter((path): path is string => Boolean(path));
+    if (!supabase || paths.length === 0) return;
+
+    const { error } = await supabase.storage.from(IMAGE_BUCKET).remove(paths);
+    if (error) {
+      setSaveState('error');
+      setSaveError(`Image removed from the document, but storage delete failed: ${error.message}`);
+    }
   }
 
   function removeImage(blockId: string, slot: ImageSlot, imageId: string) {
+    let removedImage: ImageItem | null = null;
+
     commitNodes((current) =>
       current.map((node) => {
         if (node.id !== blockId || node.kind !== 'block') return node;
+        removedImage = node[slot].find((image) => image.id === imageId) ?? null;
         return { ...node, [slot]: node[slot].filter((image) => image.id !== imageId) };
       }),
     );
+
+    if (removedImage) {
+      void deleteStoredImages([removedImage]);
+    }
+  }
+
+  function moveImage(blockId: string, slot: ImageSlot, dragImageId: string, targetImageId: string, position: DropPosition) {
+    if (dragImageId === targetImageId) return;
+
+    commitNodes((current) =>
+      current.map((node) => {
+        if (node.id !== blockId || node.kind !== 'block') return node;
+
+        const movingImage = node[slot].find((image) => image.id === dragImageId);
+        if (!movingImage) return node;
+
+        const withoutMovingImage = node[slot].filter((image) => image.id !== dragImageId);
+        const targetIndex = withoutMovingImage.findIndex((image) => image.id === targetImageId);
+        if (targetIndex === -1) return node;
+
+        const insertIndex = position === 'after' ? targetIndex + 1 : targetIndex;
+        return {
+          ...node,
+          [slot]: [...withoutMovingImage.slice(0, insertIndex), movingImage, ...withoutMovingImage.slice(insertIndex)],
+        };
+      }),
+    );
+
+    setActiveNodeId(blockId);
   }
 
   function startDrag(event: ReactDragEvent<HTMLElement>, id: string) {
@@ -594,6 +680,7 @@ export default function CreatorEditor({ document, onBack, onDocumentSaved }: Cre
             onDelete={deleteNode}
             onImageInput={handleImageInput}
             onRemoveImage={removeImage}
+            onReorderImage={moveImage}
           />
         )}
       </div>
@@ -715,7 +802,7 @@ export default function CreatorEditor({ document, onBack, onDocumentSaved }: Cre
           )}
         </section>
       ) : (
-        <LivePreview title={title.trim() || 'Untitled'} description={description} nodes={nodes} />
+        <LivePreview nodes={nodes} />
       )}
     </main>
   );
@@ -825,6 +912,7 @@ function BlockEditor({
   onDelete,
   onImageInput,
   onRemoveImage,
+  onReorderImage,
 }: {
   node: BlockNode;
   isActive: boolean;
@@ -833,6 +921,7 @@ function BlockEditor({
   onDelete: (id: string) => void;
   onImageInput: (id: string, slot: ImageSlot, event: ChangeEvent<HTMLInputElement>) => void;
   onRemoveImage: (blockId: string, slot: ImageSlot, imageId: string) => void;
+  onReorderImage: (blockId: string, slot: ImageSlot, dragImageId: string, targetImageId: string, position: DropPosition) => void;
 }) {
   const meta = BLOCKS[node.blockKind];
 
@@ -868,6 +957,7 @@ function BlockEditor({
             images={node.questionImages}
             onInput={(event) => onImageInput(node.id, 'questionImages', event)}
             onRemove={(imageId) => onRemoveImage(node.id, 'questionImages', imageId)}
+            onReorder={(dragImageId, targetImageId, position) => onReorderImage(node.id, 'questionImages', dragImageId, targetImageId, position)}
           />
           <LabeledTextarea
             label="Answer"
@@ -880,6 +970,7 @@ function BlockEditor({
             images={node.answerImages}
             onInput={(event) => onImageInput(node.id, 'answerImages', event)}
             onRemove={(imageId) => onRemoveImage(node.id, 'answerImages', imageId)}
+            onReorder={(dragImageId, targetImageId, position) => onReorderImage(node.id, 'answerImages', dragImageId, targetImageId, position)}
           />
         </div>
       ) : (
@@ -895,6 +986,7 @@ function BlockEditor({
             images={node.images}
             onInput={(event) => onImageInput(node.id, 'images', event)}
             onRemove={(imageId) => onRemoveImage(node.id, 'images', imageId)}
+            onReorder={(dragImageId, targetImageId, position) => onReorderImage(node.id, 'images', dragImageId, targetImageId, position)}
           />
         </div>
       )}
@@ -924,12 +1016,78 @@ function ImagePicker({
   images,
   onInput,
   onRemove,
+  onReorder,
 }: {
   label: string;
   images: ImageItem[];
   onInput: (event: ChangeEvent<HTMLInputElement>) => void;
   onRemove: (imageId: string) => void;
+  onReorder: (dragImageId: string, targetImageId: string, position: DropPosition) => void;
 }) {
+  const [draggedImageId, setDraggedImageId] = useState<string | null>(null);
+  const [imageDropTarget, setImageDropTarget] = useState<{ id: string; position: DropPosition } | null>(null);
+  const [selectedImageIndex, setSelectedImageIndex] = useState<number | null>(null);
+  const imageDragStartedRef = useRef(false);
+  const lastImageDragAtRef = useRef(0);
+
+  useEffect(() => {
+    if (selectedImageIndex !== null && selectedImageIndex >= images.length) {
+      setSelectedImageIndex(images.length ? images.length - 1 : null);
+    }
+  }, [images.length, selectedImageIndex]);
+
+  function getImageDropPosition(event: ReactDragEvent<HTMLElement>): DropPosition {
+    const rect = event.currentTarget.getBoundingClientRect();
+    return event.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
+  }
+
+  function handleImageDragStart(event: ReactDragEvent<HTMLElement>, imageId: string) {
+    event.stopPropagation();
+    imageDragStartedRef.current = true;
+    setDraggedImageId(imageId);
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('application/x-gaionedu-image-id', imageId);
+  }
+
+  function handleImageDragOver(event: ReactDragEvent<HTMLElement>, targetImageId: string) {
+    const dragImageId = event.dataTransfer.getData('application/x-gaionedu-image-id') || draggedImageId;
+    if (!dragImageId || dragImageId === targetImageId) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    setImageDropTarget({ id: targetImageId, position: getImageDropPosition(event) });
+  }
+
+  function handleImageDrop(event: ReactDragEvent<HTMLElement>, targetImageId: string) {
+    event.preventDefault();
+    event.stopPropagation();
+
+    const dragImageId = event.dataTransfer.getData('application/x-gaionedu-image-id') || draggedImageId;
+    if (!dragImageId || dragImageId === targetImageId) {
+      setDraggedImageId(null);
+      setImageDropTarget(null);
+      return;
+    }
+
+    onReorder(dragImageId, targetImageId, getImageDropPosition(event));
+    setDraggedImageId(null);
+    setImageDropTarget(null);
+  }
+
+  function handleImageDragEnd() {
+    setDraggedImageId(null);
+    setImageDropTarget(null);
+    lastImageDragAtRef.current = Date.now();
+    window.setTimeout(() => {
+      imageDragStartedRef.current = false;
+    }, 200);
+  }
+
+  function openImagePreview(index: number) {
+    if (imageDragStartedRef.current || Date.now() - lastImageDragAtRef.current < 250) return;
+    setSelectedImageIndex(index);
+  }
+
   return (
     <div>
       <label className="inline-flex cursor-pointer items-center rounded-2xl border border-slate-200 bg-white/90 px-4 py-2 text-sm font-semibold text-slate-700 transition hover:bg-white">
@@ -938,34 +1096,182 @@ function ImagePicker({
       </label>
       {images.length > 0 ? (
         <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
-          {images.map((image) => (
-            <figure key={image.id} className="relative overflow-hidden rounded-2xl border border-white bg-white shadow-sm">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={image.dataUrl} alt={image.name} className="h-28 w-full object-cover" />
-              <figcaption className="truncate px-2 py-1 text-xs text-slate-500">{image.name}</figcaption>
-              <button
-                type="button"
-                onClick={() => onRemove(image.id)}
-                className="absolute right-2 top-2 rounded-full bg-white/90 px-2 py-1 text-xs font-bold text-red-600 shadow-sm hover:bg-red-50"
+          {images.map((image, index) => {
+            const isImageDragging = draggedImageId === image.id;
+            const isDropBefore = imageDropTarget?.id === image.id && imageDropTarget.position === 'before';
+            const isDropAfter = imageDropTarget?.id === image.id && imageDropTarget.position === 'after';
+
+            return (
+              <figure
+                key={image.id}
+                draggable
+                onDragStart={(event) => handleImageDragStart(event, image.id)}
+                onDragEnter={(event) => handleImageDragOver(event, image.id)}
+                onDragOver={(event) => handleImageDragOver(event, image.id)}
+                onDrop={(event) => handleImageDrop(event, image.id)}
+                onDragEnd={handleImageDragEnd}
+                onClick={() => openImagePreview(index)}
+                className={cx(
+                  'relative cursor-grab overflow-hidden rounded-2xl border border-white bg-white shadow-sm transition hover:border-slate-300 active:cursor-grabbing',
+                  isImageDragging && 'opacity-45',
+                  isDropBefore && 'before:absolute before:bottom-2 before:left-1 before:top-2 before:z-10 before:w-1 before:rounded-full before:bg-slate-950',
+                  isDropAfter && 'after:absolute after:bottom-2 after:right-1 after:top-2 after:z-10 after:w-1 after:rounded-full after:bg-slate-950',
+                )}
+                title="Click to preview. Drag image to reorder."
               >
-                Remove
-              </button>
-            </figure>
-          ))}
+                <div className="flex h-32 items-center justify-center bg-slate-50 p-2">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src={imageSource(image)} alt={image.name} draggable={false} className="max-h-full max-w-full object-contain" />
+                </div>
+                <figcaption className="truncate px-2 py-1 text-xs text-slate-500">{image.name}</figcaption>
+                <button
+                  type="button"
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onRemove(image.id);
+                  }}
+                  className="absolute right-2 top-2 rounded-full bg-white/90 px-2 py-1 text-xs font-bold text-red-600 shadow-sm hover:bg-red-50"
+                >
+                  Remove
+                </button>
+              </figure>
+            );
+          })}
         </div>
       ) : null}
+      <ImageLightbox
+        images={images}
+        activeIndex={selectedImageIndex}
+        onClose={() => setSelectedImageIndex(null)}
+        onPrevious={() => setSelectedImageIndex((current) => (current === null ? null : (current - 1 + images.length) % images.length))}
+        onNext={() => setSelectedImageIndex((current) => (current === null ? null : (current + 1) % images.length))}
+      />
     </div>
   );
 }
 
-function LivePreview({ title, description, nodes }: { title: string; description: string; nodes: DocNode[] }) {
+function ImageLightbox({
+  images,
+  activeIndex,
+  onClose,
+  onPrevious,
+  onNext,
+}: {
+  images: ImageItem[];
+  activeIndex: number | null;
+  onClose: () => void;
+  onPrevious: () => void;
+  onNext: () => void;
+}) {
+  const [isMounted, setIsMounted] = useState(false);
+  const activeImage = activeIndex === null ? null : images[activeIndex];
+
+  useEffect(() => {
+    setIsMounted(true);
+  }, []);
+
+  useEffect(() => {
+    if (!activeImage) return;
+
+    const originalBodyOverflow = document.body.style.overflow;
+    const originalBodyPaddingRight = document.body.style.paddingRight;
+    const originalHtmlOverflow = document.documentElement.style.overflow;
+    const scrollbarWidth = window.innerWidth - document.documentElement.clientWidth;
+
+    document.body.style.overflow = 'hidden';
+    document.documentElement.style.overflow = 'hidden';
+    if (scrollbarWidth > 0) {
+      document.body.style.paddingRight = `${scrollbarWidth}px`;
+    }
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') onClose();
+      if (event.key === 'ArrowLeft') onPrevious();
+      if (event.key === 'ArrowRight') onNext();
+    }
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.body.style.overflow = originalBodyOverflow;
+      document.body.style.paddingRight = originalBodyPaddingRight;
+      document.documentElement.style.overflow = originalHtmlOverflow;
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [activeImage, onClose, onNext, onPrevious]);
+
+  if (!activeImage || activeIndex === null || !isMounted) return null;
+
+  return createPortal(
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Image preview"
+      className="fixed inset-0 z-[9999] flex h-screen w-screen items-center justify-center overflow-hidden bg-black/80 text-white backdrop-blur-[2px]"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <button
+        type="button"
+        onMouseDown={(event) => event.stopPropagation()}
+        onClick={onClose}
+        className="absolute right-5 top-5 z-20 rounded-full bg-white/10 px-4 py-2 text-sm font-bold text-white backdrop-blur transition hover:bg-white/20"
+      >
+        Close
+      </button>
+
+      <div className="absolute left-5 top-5 z-20 max-w-[calc(100vw-10rem)] text-white/80" onMouseDown={(event) => event.stopPropagation()}>
+        <p className="truncate text-sm font-bold text-white">{activeImage.name}</p>
+        <p className="text-xs text-white/60">Image preview</p>
+      </div>
+
+      {images.length > 1 ? (
+        <button
+          type="button"
+          onMouseDown={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation();
+            onPrevious();
+          }}
+          className="absolute left-5 top-1/2 z-20 -translate-y-1/2 rounded-full bg-white/10 px-4 py-3 text-sm font-bold text-white backdrop-blur transition hover:bg-white/20"
+          aria-label="View previous image"
+        >
+          Prev
+        </button>
+      ) : null}
+
+      <div className="flex h-full w-full items-center justify-center p-6 pb-20 pt-16" onMouseDown={(event) => event.stopPropagation()}>
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src={imageSource(activeImage)} alt={activeImage.name} className="max-h-full max-w-full select-none object-contain" />
+      </div>
+
+      {images.length > 1 ? (
+        <button
+          type="button"
+          onMouseDown={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation();
+            onNext();
+          }}
+          className="absolute right-5 top-1/2 z-20 -translate-y-1/2 rounded-full bg-white/10 px-4 py-3 text-sm font-bold text-white backdrop-blur transition hover:bg-white/20"
+          aria-label="View next image"
+        >
+          Next
+        </button>
+      ) : null}
+
+      <div className="absolute bottom-6 left-1/2 z-20 -translate-x-1/2 rounded-full bg-white/10 px-4 py-2 text-sm font-bold text-white backdrop-blur" aria-live="polite" onMouseDown={(event) => event.stopPropagation()}>
+        {activeIndex + 1} / {images.length}
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function LivePreview({ nodes }: { nodes: DocNode[] }) {
   return (
     <section className="w-full rounded-[2rem] border border-white/70 bg-white/85 p-4 shadow-soft backdrop-blur sm:p-6">
-      <div className="mb-5 rounded-[1.5rem] border border-slate-200 bg-white p-5">
-        <p className="text-xs font-bold uppercase tracking-[0.25em] text-slate-400">Lesson preview</p>
-        <h2 className="mt-2 text-3xl font-bold tracking-tight text-slate-950">{title}</h2>
-        {description.trim() ? <LatexText text={description} className="mt-3 text-slate-600" /> : null}
-      </div>
       <div className="space-y-5 rounded-[1.5rem] border border-slate-200 bg-white p-5">
         {nodes.length > 0 ? (
           nodes.map((node) =>
@@ -1015,17 +1321,41 @@ function PreviewBlock({ node }: { node: BlockNode }) {
 }
 
 function PreviewImages({ images }: { images: ImageItem[] }) {
+  const [selectedImageIndex, setSelectedImageIndex] = useState<number | null>(null);
+
   if (!images.length) return null;
 
   return (
     <div className="mt-4 grid grid-cols-2 gap-3">
-      {images.map((image) => (
-        <figure key={image.id} className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src={image.dataUrl} alt={image.name} className="h-36 w-full object-cover" />
+      {images.map((image, index) => (
+        <figure
+          key={image.id}
+          role="button"
+          tabIndex={0}
+          onClick={() => setSelectedImageIndex(index)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault();
+              setSelectedImageIndex(index);
+            }
+          }}
+          className="cursor-pointer overflow-hidden rounded-2xl border border-slate-200 bg-white transition hover:border-slate-400"
+          title="Click to view full image"
+        >
+          <div className="flex h-36 items-center justify-center bg-slate-50 p-2">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={imageSource(image)} alt={image.name} className="max-h-full max-w-full object-contain" />
+          </div>
           <figcaption className="truncate px-3 py-2 text-xs text-slate-500">{image.name}</figcaption>
         </figure>
       ))}
+      <ImageLightbox
+        images={images}
+        activeIndex={selectedImageIndex}
+        onClose={() => setSelectedImageIndex(null)}
+        onPrevious={() => setSelectedImageIndex((current) => (current === null ? null : (current - 1 + images.length) % images.length))}
+        onNext={() => setSelectedImageIndex((current) => (current === null ? null : (current + 1) % images.length))}
+      />
     </div>
   );
 }

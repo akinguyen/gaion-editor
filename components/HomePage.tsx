@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import CreatorEditor from '@/components/CreatorEditor';
+import { useRouter } from 'next/navigation';
 import { ContentDocument, ContentDocumentRow, normalizeDocument } from '@/lib/contentTypes';
 import { isSupabaseConfigured, supabase } from '@/lib/supabaseClient';
 
@@ -25,8 +25,8 @@ function countWords(document: ContentDocument) {
 }
 
 export default function HomePage() {
+  const router = useRouter();
   const [documents, setDocuments] = useState<ContentDocument[]>([]);
-  const [activeDocument, setActiveDocument] = useState<ContentDocument | null>(null);
   const [loadState, setLoadState] = useState<LoadState>('idle');
   const [errorMessage, setErrorMessage] = useState('');
   const [isCreating, setIsCreating] = useState(false);
@@ -85,18 +85,7 @@ export default function HomePage() {
 
     const newDocument = normalizeDocument(data as ContentDocumentRow);
     setDocuments((current) => [newDocument, ...current]);
-    setActiveDocument(newDocument);
-  }
-
-  function handleDocumentSaved(updatedDocument: ContentDocument) {
-    setActiveDocument(updatedDocument);
-    setDocuments((current) => {
-      const exists = current.some((document) => document.id === updatedDocument.id);
-      const next = exists
-        ? current.map((document) => (document.id === updatedDocument.id ? updatedDocument : document))
-        : [updatedDocument, ...current];
-      return next.sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
-    });
+    router.push(`/documents/${newDocument.id}`);
   }
 
   if (!isSupabaseConfigured) {
@@ -115,19 +104,6 @@ export default function HomePage() {
     );
   }
 
-  if (activeDocument) {
-    return (
-      <CreatorEditor
-        document={activeDocument}
-        onBack={() => {
-          setActiveDocument(null);
-          void loadDocuments();
-        }}
-        onDocumentSaved={handleDocumentSaved}
-      />
-    );
-  }
-
   return (
     <main className="mx-auto flex min-h-screen w-full max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6 lg:px-8">
       <header className="rounded-[2rem] border border-white/70 bg-white/85 p-6 shadow-soft backdrop-blur sm:p-8">
@@ -136,7 +112,7 @@ export default function HomePage() {
             <p className="text-sm font-bold uppercase tracking-[0.25em] text-slate-400">GaionEdu documents</p>
             <h1 className="mt-2 text-3xl font-bold tracking-tight text-slate-950 sm:text-4xl">Content documents</h1>
             <p className="mt-3 max-w-2xl text-base leading-7 text-slate-600">
-              Create a new lesson document, or reopen an existing one. Edits are auto-saved to Supabase while you work.
+              Create a new lesson document, or reopen an existing one. Each document now opens at its own URL and edits are auto-saved to Supabase while you work.
             </p>
           </div>
           <button
@@ -163,7 +139,7 @@ export default function HomePage() {
               <button
                 key={document.id}
                 type="button"
-                onClick={() => setActiveDocument(document)}
+                onClick={() => router.push(`/documents/${document.id}`)}
                 className="group rounded-[1.5rem] border border-slate-200 bg-white p-5 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-slate-300 hover:shadow-md"
               >
                 <div className="flex items-start justify-between gap-3">
