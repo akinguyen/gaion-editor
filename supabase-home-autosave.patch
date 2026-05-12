@@ -1,0 +1,711 @@
+diff -ruN old_project/.env.example new_project/.env.example
+--- old_project/.env.example	1970-01-01 00:00:00.000000000 +0000
++++ new_project/.env.example	2026-05-12 18:47:01.525679624 +0000
+@@ -0,0 +1,2 @@
++NEXT_PUBLIC_SUPABASE_URL=https://your-project-ref.supabase.co
++NEXT_PUBLIC_SUPABASE_ANON_KEY=your-supabase-anon-key
+diff -ruN old_project/README.md new_project/README.md
+--- old_project/README.md	2026-05-12 18:47:01.466621374 +0000
++++ new_project/README.md	2026-05-12 18:47:01.518128039 +0000
+@@ -2,11 +2,14 @@
+ 
+ A simple Next.js + Tailwind content editor for educational creators. It supports:
+ 
++- A Supabase-backed home page with a grid of saved content documents
++- Creating a new empty document from the home page
++- Editable document title and description inside the editor header
++- Auto-save for title, description, block insertion, block edits, image attachments, deletes, undo/redo, and drag reordering
+ - Vietnamese text input in every editor field
+ - Inline LaTeX with `$...$`
+ - Display LaTeX with `$$...$$`, `\(...\)`, or `\[...\]`
+-- Cursor-based block insertion inside the main document
+-- Paragraphs are explicit LaTeX Paragraph blocks added from the toolbar
++- Paragraphs as explicit LaTeX Paragraph blocks added from the toolbar
+ - Full-width editor with a Preview button that toggles between editing and previewing
+ - Drag-and-drop reordering for paragraphs and content blocks
+ - Colored blocks:
+@@ -14,15 +17,36 @@
+   - Interactive Block: light blue
+   - Definition: light green
+   - Question / Answer: light red
+-  - Illustration: light gray
++  - Illustration: light purple
+ - Image attachments for every block input
+ - Separate question and answer inputs for Q/A blocks
+ - Delete controls for paragraphs and content blocks
+-- Preview mode with rendered math
++- Preview mode with rendered math and clickable URLs
+ 
+ ## Requirements
+ 
+ - Node.js 20.9 or newer
++- A Supabase project
++
++## Supabase setup
++
++1. Create a Supabase project.
++2. Open **SQL Editor** in the Supabase Dashboard.
++3. Run the SQL in `supabase/schema.sql`.
++4. Copy `.env.example` to `.env.local`:
++
++```bash
++cp .env.example .env.local
++```
++
++5. Fill in your Supabase values:
++
++```bash
++NEXT_PUBLIC_SUPABASE_URL=https://your-project-ref.supabase.co
++NEXT_PUBLIC_SUPABASE_ANON_KEY=your-supabase-anon-key
++```
++
++For this prototype, the SQL enables anonymous insert/read/update policies so the app can work without authentication. For production, add Supabase Auth and replace those policies with user-owned document policies.
+ 
+ ## Run locally
+ 
+@@ -39,13 +63,15 @@
+ 
+ ## How to use
+ 
+-1. Click **+ Paragraph** in the toolbar to create a LaTeX Paragraph block. The editor starts empty and does not add one automatically.
+-2. Type lesson content in the paragraph textarea.
+-3. Put your cursor where you want another block to appear, then click a toolbar block button.
+-4. The block is inserted at the cursor position. If there is text after the cursor, that existing text is preserved as a following paragraph block.
+-5. Type descriptions, questions, answers, and attach images as needed.
+-6. Drag the handle on any paragraph or content block to move it to a different position.
+-7. Click **Preview lesson** to hide the editor and view the rendered textbook preview. Click **Back to editor** to continue editing.
++1. On the home page, click **+ New document**.
++2. The app opens an empty document named **Untitled**.
++3. Edit the title and description in the first white editor card.
++4. Click **+ Paragraph** in the toolbar to create a LaTeX Paragraph block. The editor starts empty and does not add one automatically.
++5. Click any block to make it active. New toolbar blocks are inserted after the active block. If no block is active, new blocks append to the end.
++6. Type descriptions, questions, answers, and attach images as needed.
++7. Drag the handle on any paragraph or content block to move it to a different position.
++8. Click **Preview lesson** to hide the editor and view the rendered textbook preview. Click **Back to editor** to continue editing.
++9. Click **Documents** to return to the home page. The document stays saved in Supabase.
+ 
+ ## LaTeX examples
+ 
+@@ -62,3 +88,13 @@
+ ```
+ 
+ Vietnamese text outside math renders normally. For Vietnamese text inside math mode, use LaTeX text helpers such as `\text{...}` when needed.
++
++## New files added for Supabase
++
++```text
++.env.example
++lib/contentTypes.ts
++lib/supabaseClient.ts
++supabase/schema.sql
++components/HomePage.tsx
++```
+diff -ruN old_project/app/page.tsx new_project/app/page.tsx
+--- old_project/app/page.tsx	2026-05-12 18:47:01.422328379 +0000
++++ new_project/app/page.tsx	2026-05-12 18:47:01.505773401 +0000
+@@ -1,5 +1,5 @@
+-import CreatorEditor from '@/components/CreatorEditor';
++import HomePage from '@/components/HomePage';
+ 
+ export default function Home() {
+-  return <CreatorEditor />;
++  return <HomePage />;
+ }
+diff -ruN old_project/components/CreatorEditor.tsx new_project/components/CreatorEditor.tsx
+--- old_project/components/CreatorEditor.tsx	2026-05-12 18:47:01.424909479 +0000
++++ new_project/components/CreatorEditor.tsx	2026-05-12 18:47:01.508044736 +0000
+@@ -2,26 +2,21 @@
+ 
+ import { ChangeEvent, DragEvent as ReactDragEvent, ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+ import katex from 'katex';
+-
+-type BlockKind = 'animation' | 'interactive' | 'definition' | 'qa' | 'illustration';
+-type InsertKind = 'paragraph' | BlockKind;
+-type ViewMode = 'editor' | 'preview';
+-type DropPosition = 'before' | 'after';
+-type ImageItem = { id: string; name: string; dataUrl: string };
+-type ParagraphNode = { id: string; kind: 'paragraph'; text: string };
+-type BlockNode = {
+-  id: string;
+-  kind: 'block';
+-  blockKind: BlockKind;
+-  description: string;
+-  question: string;
+-  answer: string;
+-  images: ImageItem[];
+-  questionImages: ImageItem[];
+-  answerImages: ImageItem[];
+-};
+-type DocNode = ParagraphNode | BlockNode;
+-type ImageSlot = 'images' | 'questionImages' | 'answerImages';
++import { supabase } from '@/lib/supabaseClient';
++import {
++  BlockKind,
++  BlockNode,
++  ContentDocument,
++  ContentDocumentRow,
++  DocNode,
++  DropPosition,
++  ImageItem,
++  ImageSlot,
++  InsertKind,
++  ParagraphNode,
++  ViewMode,
++  normalizeDocument,
++} from '@/lib/contentTypes';
+ 
+ type BlockMeta = {
+   label: string;
+@@ -231,8 +226,18 @@
+   return Math.max(min, value.split('\n').length + 1);
+ }
+ 
+-export default function CreatorEditor() {
+-  const [nodes, setNodes] = useState<DocNode[]>([]);
++type CreatorEditorProps = {
++  document: ContentDocument;
++  onBack: () => void;
++  onDocumentSaved?: (document: ContentDocument) => void;
++};
++
++type SaveState = 'saved' | 'saving' | 'error';
++
++export default function CreatorEditor({ document, onBack, onDocumentSaved }: CreatorEditorProps) {
++  const [title, setTitle] = useState(document.title || 'Untitled');
++  const [description, setDescription] = useState(document.description ?? '');
++  const [nodes, setNodes] = useState<DocNode[]>(document.nodes ?? []);
+   const [viewMode, setViewMode] = useState<ViewMode>('editor');
+   const [cursor, setCursor] = useState<{ paragraphId: string; offset: number } | null>(null);
+   const [pendingFocus, setPendingFocus] = useState<{ id: string; offset: number } | null>(null);
+@@ -241,9 +246,14 @@
+   const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
+   const [undoStack, setUndoStack] = useState<DocNode[][]>([]);
+   const [redoStack, setRedoStack] = useState<DocNode[][]>([]);
++  const [saveState, setSaveState] = useState<SaveState>('saved');
++  const [saveError, setSaveError] = useState('');
++  const [lastSavedAt, setLastSavedAt] = useState(document.updated_at);
+   const paragraphRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
+   const nodesRef = useRef<DocNode[]>(nodes);
+   const draggedIdRef = useRef<string | null>(null);
++  const skipInitialSaveRef = useRef(true);
++  const onDocumentSavedRef = useRef(onDocumentSaved);
+ 
+   function sameNodeOrder(a: DocNode[], b: DocNode[]) {
+     return a.length === b.length && a.every((node, index) => node === b[index]);
+@@ -287,11 +297,88 @@
+     });
+   }
+ 
++  async function saveDocumentSnapshot(titleSnapshot: string, descriptionSnapshot: string, nodesSnapshot: DocNode[]) {
++    if (!supabase) return null;
++
++    setSaveState('saving');
++    setSaveError('');
++
++    const safeTitle = titleSnapshot.trim() || 'Untitled';
++    const { data, error } = await supabase
++      .from('content_documents')
++      .update({
++        title: safeTitle,
++        description: descriptionSnapshot,
++        content: nodesSnapshot,
++      })
++      .eq('id', document.id)
++      .select('id,title,description,content,created_at,updated_at')
++      .single();
++
++    if (error) {
++      setSaveState('error');
++      setSaveError(error.message);
++      return null;
++    }
++
++    const savedDocument = normalizeDocument(data as ContentDocumentRow);
++    setLastSavedAt(savedDocument.updated_at);
++    setSaveState('saved');
++    onDocumentSavedRef.current?.(savedDocument);
++    return savedDocument;
++  }
++
++  async function handleBackToHome() {
++    await saveDocumentSnapshot(title, description, nodesRef.current);
++    onBack();
++  }
++
++  useEffect(() => {
++    onDocumentSavedRef.current = onDocumentSaved;
++  }, [onDocumentSaved]);
++
++  useEffect(() => {
++    const nextNodes = document.nodes ?? [];
++    setTitle(document.title || 'Untitled');
++    setDescription(document.description ?? '');
++    setNodes(nextNodes);
++    nodesRef.current = nextNodes;
++    setViewMode('editor');
++    setCursor(null);
++    setPendingFocus(null);
++    setDraggedId(null);
++    setDropTarget(null);
++    setActiveNodeId(null);
++    setUndoStack([]);
++    setRedoStack([]);
++    setSaveState('saved');
++    setSaveError('');
++    setLastSavedAt(document.updated_at);
++    skipInitialSaveRef.current = true;
++  }, [document.id]);
++
+   useEffect(() => {
+     nodesRef.current = nodes;
+   }, [nodes]);
+ 
+   useEffect(() => {
++    if (skipInitialSaveRef.current) {
++      skipInitialSaveRef.current = false;
++      return;
++    }
++
++    const titleSnapshot = title;
++    const descriptionSnapshot = description;
++    const nodesSnapshot = nodes;
++
++    const timeoutId = window.setTimeout(() => {
++      void saveDocumentSnapshot(titleSnapshot, descriptionSnapshot, nodesSnapshot);
++    }, 700);
++
++    return () => window.clearTimeout(timeoutId);
++  }, [title, description, nodes, document.id]);
++
++  useEffect(() => {
+     function handleKeyDown(event: KeyboardEvent) {
+       const usesShortcutModifier = event.ctrlKey || event.metaKey;
+       if (!usesShortcutModifier) return;
+@@ -516,13 +603,37 @@
+   return (
+     <main className="mx-auto flex min-h-screen w-full max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6 lg:px-8">
+       <header className="rounded-[2rem] border border-white/70 bg-white/80 p-6 shadow-soft backdrop-blur">
+-        <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+-          <div>
+-            <h1 className="text-3xl font-bold tracking-tight text-slate-950 sm:text-4xl">Content Creator Editor</h1>
+-            <p className="mt-3 max-w-3xl text-base leading-7 text-slate-600">
+-              Build the lesson from blocks. Add a LaTeX paragraph from the toolbar, type Vietnamese directly, render math with{' '}
+-              <code className="rounded bg-slate-100 px-1.5 py-0.5">$...$</code> or <code className="rounded bg-slate-100 px-1.5 py-0.5">$$...$$</code>, click any block to make it active, then insert after it or drag blocks to reorder them.
+-            </p>
++        <div className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
++          <button
++            type="button"
++            onClick={() => void handleBackToHome()}
++            className="w-fit rounded-2xl border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 transition hover:bg-slate-50"
++          >
++            ← Documents
++          </button>
++          <SaveStatus state={saveState} error={saveError} lastSavedAt={lastSavedAt} />
++        </div>
++
++        <div className="grid gap-5 lg:grid-cols-[1fr_auto] lg:items-start">
++          <div className="grid gap-3">
++            <input
++              value={title}
++              onChange={(event) => setTitle(event.currentTarget.value)}
++              placeholder="Untitled"
++              lang="vi"
++              className="w-full rounded-2xl border border-transparent bg-transparent px-0 py-1 text-3xl font-bold tracking-tight text-slate-950 outline-none transition placeholder:text-slate-400 focus:border-slate-200 focus:bg-white focus:px-4 sm:text-4xl"
++              aria-label="Document title"
++            />
++            <textarea
++              value={description}
++              onChange={(event) => setDescription(event.currentTarget.value)}
++              rows={textareaRows(description, 2)}
++              spellCheck
++              lang="vi"
++              placeholder="Write a short document description here..."
++              className="w-full rounded-2xl border border-slate-200 bg-white/70 px-4 py-3 text-base leading-7 text-slate-700 outline-none transition placeholder:text-slate-400 focus:border-slate-400 focus:bg-white"
++              aria-label="Document description"
++            />
+           </div>
+           <div className="text-center">
+             <div className="rounded-2xl border border-slate-200 bg-white px-5 py-3">
+@@ -604,12 +715,35 @@
+           )}
+         </section>
+       ) : (
+-        <LivePreview nodes={nodes} />
++        <LivePreview title={title.trim() || 'Untitled'} description={description} nodes={nodes} />
+       )}
+     </main>
+   );
+ }
+ 
++function SaveStatus({ state, error, lastSavedAt }: { state: SaveState; error: string; lastSavedAt: string }) {
++  const label =
++    state === 'saving'
++      ? 'Saving...'
++      : state === 'error'
++        ? `Save failed${error ? `: ${error}` : ''}`
++        : `Saved ${new Date(lastSavedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
++
++  return (
++    <span
++      className={cx(
++        'inline-flex w-fit items-center rounded-full border px-3 py-1.5 text-xs font-bold',
++        state === 'saving' && 'border-blue-200 bg-blue-50 text-blue-700',
++        state === 'error' && 'border-red-200 bg-red-50 text-red-700',
++        state === 'saved' && 'border-green-200 bg-green-50 text-green-700',
++      )}
++      title={error || undefined}
++    >
++      {label}
++    </span>
++  );
++}
++
+ function DragHandle({ onDragStart, onDragEnd }: { onDragStart: (event: ReactDragEvent<HTMLElement>) => void; onDragEnd: () => void }) {
+   return (
+     <span
+@@ -824,12 +958,13 @@
+   );
+ }
+ 
+-function LivePreview({ nodes }: { nodes: DocNode[] }) {
++function LivePreview({ title, description, nodes }: { title: string; description: string; nodes: DocNode[] }) {
+   return (
+     <section className="w-full rounded-[2rem] border border-white/70 bg-white/85 p-4 shadow-soft backdrop-blur sm:p-6">
+-      <div className="mb-5">
+-        <h2 className="text-xl font-bold text-slate-950">Lesson preview</h2>
+-        <p className="mt-1 text-sm text-slate-500">The editor is hidden while preview mode is open. Use the toolbar button to continue editing.</p>
++      <div className="mb-5 rounded-[1.5rem] border border-slate-200 bg-white p-5">
++        <p className="text-xs font-bold uppercase tracking-[0.25em] text-slate-400">Lesson preview</p>
++        <h2 className="mt-2 text-3xl font-bold tracking-tight text-slate-950">{title}</h2>
++        {description.trim() ? <LatexText text={description} className="mt-3 text-slate-600" /> : null}
+       </div>
+       <div className="space-y-5 rounded-[1.5rem] border border-slate-200 bg-white p-5">
+         {nodes.length > 0 ? (
+diff -ruN old_project/components/HomePage.tsx new_project/components/HomePage.tsx
+--- old_project/components/HomePage.tsx	1970-01-01 00:00:00.000000000 +0000
++++ new_project/components/HomePage.tsx	2026-05-12 18:47:01.509523619 +0000
+@@ -0,0 +1,193 @@
++'use client';
++
++import { useCallback, useEffect, useMemo, useState } from 'react';
++import CreatorEditor from '@/components/CreatorEditor';
++import { ContentDocument, ContentDocumentRow, normalizeDocument } from '@/lib/contentTypes';
++import { isSupabaseConfigured, supabase } from '@/lib/supabaseClient';
++
++type LoadState = 'idle' | 'loading' | 'ready' | 'error';
++
++function formatDate(value: string) {
++  try {
++    return new Intl.DateTimeFormat('vi-VN', {
++      dateStyle: 'medium',
++      timeStyle: 'short',
++    }).format(new Date(value));
++  } catch {
++    return value;
++  }
++}
++
++function countWords(document: ContentDocument) {
++  return document.nodes
++    .filter((node) => node.kind === 'paragraph')
++    .flatMap((node) => node.text.trim().split(/\s+/).filter(Boolean)).length;
++}
++
++export default function HomePage() {
++  const [documents, setDocuments] = useState<ContentDocument[]>([]);
++  const [activeDocument, setActiveDocument] = useState<ContentDocument | null>(null);
++  const [loadState, setLoadState] = useState<LoadState>('idle');
++  const [errorMessage, setErrorMessage] = useState('');
++  const [isCreating, setIsCreating] = useState(false);
++
++  const sortedDocuments = useMemo(
++    () => [...documents].sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime()),
++    [documents],
++  );
++
++  const loadDocuments = useCallback(async () => {
++    if (!supabase) return;
++
++    setLoadState('loading');
++    setErrorMessage('');
++
++    const { data, error } = await supabase
++      .from('content_documents')
++      .select('id,title,description,content,created_at,updated_at')
++      .order('updated_at', { ascending: false });
++
++    if (error) {
++      setLoadState('error');
++      setErrorMessage(error.message);
++      return;
++    }
++
++    setDocuments(((data ?? []) as ContentDocumentRow[]).map(normalizeDocument));
++    setLoadState('ready');
++  }, []);
++
++  useEffect(() => {
++    if (isSupabaseConfigured) {
++      void loadDocuments();
++    }
++  }, [loadDocuments]);
++
++  async function createDocument() {
++    if (!supabase || isCreating) return;
++
++    setIsCreating(true);
++    setErrorMessage('');
++
++    const { data, error } = await supabase
++      .from('content_documents')
++      .insert({ title: 'Untitled', description: '', content: [] })
++      .select('id,title,description,content,created_at,updated_at')
++      .single();
++
++    setIsCreating(false);
++
++    if (error) {
++      setErrorMessage(error.message);
++      setLoadState('error');
++      return;
++    }
++
++    const newDocument = normalizeDocument(data as ContentDocumentRow);
++    setDocuments((current) => [newDocument, ...current]);
++    setActiveDocument(newDocument);
++  }
++
++  function handleDocumentSaved(updatedDocument: ContentDocument) {
++    setActiveDocument(updatedDocument);
++    setDocuments((current) => {
++      const exists = current.some((document) => document.id === updatedDocument.id);
++      const next = exists
++        ? current.map((document) => (document.id === updatedDocument.id ? updatedDocument : document))
++        : [updatedDocument, ...current];
++      return next.sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
++    });
++  }
++
++  if (!isSupabaseConfigured) {
++    return (
++      <main className="mx-auto flex min-h-screen w-full max-w-5xl items-center px-4 py-10 sm:px-6 lg:px-8">
++        <section className="w-full rounded-[2rem] border border-white/70 bg-white/90 p-6 shadow-soft backdrop-blur sm:p-8">
++          <p className="text-sm font-bold uppercase tracking-[0.25em] text-slate-400">Setup needed</p>
++          <h1 className="mt-3 text-3xl font-bold tracking-tight text-slate-950 sm:text-4xl">Connect Supabase first</h1>
++          <p className="mt-4 max-w-3xl text-base leading-7 text-slate-600">
++            Create a Supabase project, run <code className="rounded bg-slate-100 px-1.5 py-0.5">supabase/schema.sql</code>, then copy{' '}
++            <code className="rounded bg-slate-100 px-1.5 py-0.5">.env.example</code> to{' '}
++            <code className="rounded bg-slate-100 px-1.5 py-0.5">.env.local</code> and add your project URL and anon key.
++          </p>
++        </section>
++      </main>
++    );
++  }
++
++  if (activeDocument) {
++    return (
++      <CreatorEditor
++        document={activeDocument}
++        onBack={() => {
++          setActiveDocument(null);
++          void loadDocuments();
++        }}
++        onDocumentSaved={handleDocumentSaved}
++      />
++    );
++  }
++
++  return (
++    <main className="mx-auto flex min-h-screen w-full max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6 lg:px-8">
++      <header className="rounded-[2rem] border border-white/70 bg-white/85 p-6 shadow-soft backdrop-blur sm:p-8">
++        <div className="flex flex-col gap-5 sm:flex-row sm:items-center sm:justify-between">
++          <div>
++            <p className="text-sm font-bold uppercase tracking-[0.25em] text-slate-400">GaionEdu documents</p>
++            <h1 className="mt-2 text-3xl font-bold tracking-tight text-slate-950 sm:text-4xl">Content documents</h1>
++            <p className="mt-3 max-w-2xl text-base leading-7 text-slate-600">
++              Create a new lesson document, or reopen an existing one. Edits are auto-saved to Supabase while you work.
++            </p>
++          </div>
++          <button
++            type="button"
++            onClick={createDocument}
++            disabled={isCreating}
++            className="inline-flex w-fit items-center justify-center rounded-2xl border border-slate-900 bg-slate-950 px-5 py-3 text-sm font-bold text-white shadow-sm transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
++          >
++            {isCreating ? 'Creating...' : '+ New document'}
++          </button>
++        </div>
++      </header>
++
++      {errorMessage ? (
++        <div className="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-semibold text-red-700">{errorMessage}</div>
++      ) : null}
++
++      <section className="rounded-[2rem] border border-white/70 bg-white/80 p-4 shadow-soft backdrop-blur sm:p-6">
++        {loadState === 'loading' ? (
++          <div className="rounded-[1.5rem] border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-500">Loading documents...</div>
++        ) : sortedDocuments.length > 0 ? (
++          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
++            {sortedDocuments.map((document) => (
++              <button
++                key={document.id}
++                type="button"
++                onClick={() => setActiveDocument(document)}
++                className="group rounded-[1.5rem] border border-slate-200 bg-white p-5 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-slate-300 hover:shadow-md"
++              >
++                <div className="flex items-start justify-between gap-3">
++                  <h2 className="line-clamp-2 text-xl font-bold text-slate-950 group-hover:text-slate-700">{document.title || 'Untitled'}</h2>
++                  <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-bold text-slate-500">Edit</span>
++                </div>
++                <p className="mt-3 line-clamp-3 min-h-[4.5rem] text-sm leading-6 text-slate-500">
++                  {document.description || 'No description yet.'}
++                </p>
++                <div className="mt-5 flex items-center justify-between border-t border-slate-100 pt-4 text-xs font-semibold text-slate-500">
++                  <span>{countWords(document)} words</span>
++                  <span>{document.nodes.length} blocks</span>
++                </div>
++                <p className="mt-2 text-xs text-slate-400">Updated {formatDate(document.updated_at)}</p>
++              </button>
++            ))}
++          </div>
++        ) : (
++          <div className="rounded-[1.5rem] border border-dashed border-slate-300 bg-white p-8 text-center">
++            <h2 className="text-xl font-bold text-slate-950">No documents yet</h2>
++            <p className="mx-auto mt-2 max-w-2xl text-sm leading-6 text-slate-500">Click New document to create your first empty content document.</p>
++          </div>
++        )}
++      </section>
++    </main>
++  );
++}
+diff -ruN old_project/lib/contentTypes.ts new_project/lib/contentTypes.ts
+--- old_project/lib/contentTypes.ts	1970-01-01 00:00:00.000000000 +0000
++++ new_project/lib/contentTypes.ts	2026-05-12 18:47:01.520671547 +0000
+@@ -0,0 +1,48 @@
++export type BlockKind = 'animation' | 'interactive' | 'definition' | 'qa' | 'illustration';
++export type InsertKind = 'paragraph' | BlockKind;
++export type ViewMode = 'editor' | 'preview';
++export type DropPosition = 'before' | 'after';
++export type ImageItem = { id: string; name: string; dataUrl: string };
++export type ParagraphNode = { id: string; kind: 'paragraph'; text: string };
++export type BlockNode = {
++  id: string;
++  kind: 'block';
++  blockKind: BlockKind;
++  description: string;
++  question: string;
++  answer: string;
++  images: ImageItem[];
++  questionImages: ImageItem[];
++  answerImages: ImageItem[];
++};
++export type DocNode = ParagraphNode | BlockNode;
++export type ImageSlot = 'images' | 'questionImages' | 'answerImages';
++
++export type ContentDocument = {
++  id: string;
++  title: string;
++  description: string;
++  nodes: DocNode[];
++  created_at: string;
++  updated_at: string;
++};
++
++export type ContentDocumentRow = {
++  id: string;
++  title: string | null;
++  description: string | null;
++  content: unknown;
++  created_at: string;
++  updated_at: string;
++};
++
++export function normalizeDocument(row: ContentDocumentRow): ContentDocument {
++  return {
++    id: row.id,
++    title: row.title?.trim() || 'Untitled',
++    description: row.description ?? '',
++    nodes: Array.isArray(row.content) ? (row.content as DocNode[]) : [],
++    created_at: row.created_at,
++    updated_at: row.updated_at,
++  };
++}
+diff -ruN old_project/lib/supabaseClient.ts new_project/lib/supabaseClient.ts
+--- old_project/lib/supabaseClient.ts	1970-01-01 00:00:00.000000000 +0000
++++ new_project/lib/supabaseClient.ts	2026-05-12 18:47:01.522833337 +0000
+@@ -0,0 +1,8 @@
++import { createClient } from '@supabase/supabase-js';
++
++const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
++const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
++
++export const isSupabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
++
++export const supabase = isSupabaseConfigured ? createClient(supabaseUrl!, supabaseAnonKey!) : null;
+diff -ruN old_project/package.json new_project/package.json
+--- old_project/package.json	2026-05-12 18:47:01.425814200 +0000
++++ new_project/package.json	2026-05-12 18:47:01.510493100 +0000
+@@ -14,7 +14,8 @@
+     "katex": "^0.16.22",
+     "next": "latest",
+     "react": "latest",
+-    "react-dom": "latest"
++    "react-dom": "latest",
++    "@supabase/supabase-js": "^2.47.10"
+   },
+   "devDependencies": {
+     "@types/node": "latest",
+diff -ruN old_project/supabase/schema.sql new_project/supabase/schema.sql
+--- old_project/supabase/schema.sql	1970-01-01 00:00:00.000000000 +0000
++++ new_project/supabase/schema.sql	2026-05-12 18:47:01.524649842 +0000
+@@ -0,0 +1,50 @@
++-- Supabase schema for the Content Creator Editor prototype.
++-- Run this in Supabase Dashboard > SQL Editor.
++
++create extension if not exists pgcrypto;
++
++create table if not exists public.content_documents (
++  id uuid primary key default gen_random_uuid(),
++  title text not null default 'Untitled',
++  description text not null default '',
++  content jsonb not null default '[]'::jsonb,
++  created_at timestamptz not null default now(),
++  updated_at timestamptz not null default now()
++);
++
++create or replace function public.set_updated_at()
++returns trigger as $$
++begin
++  new.updated_at = now();
++  return new;
++end;
++$$ language plpgsql;
++
++drop trigger if exists content_documents_set_updated_at on public.content_documents;
++create trigger content_documents_set_updated_at
++before update on public.content_documents
++for each row
++execute function public.set_updated_at();
++
++alter table public.content_documents enable row level security;
++
++-- Prototype policies: allow your public anon key to create, read, and update documents.
++-- For a real multi-user app, replace these with authenticated policies using auth.uid().
++drop policy if exists "content documents anon select" on public.content_documents;
++create policy "content documents anon select"
++on public.content_documents for select
++to anon
++using (true);
++
++drop policy if exists "content documents anon insert" on public.content_documents;
++create policy "content documents anon insert"
++on public.content_documents for insert
++to anon
++with check (true);
++
++drop policy if exists "content documents anon update" on public.content_documents;
++create policy "content documents anon update"
++on public.content_documents for update
++to anon
++using (true)
++with check (true);
